@@ -25,3 +25,4 @@ info.log
 notebooks/*
 !notebooks/etl.ipynb
 !notebooks/groundtruth.ipynb
+!notebooks/eit_adaptivefiltering_v3_executed.ipynb
