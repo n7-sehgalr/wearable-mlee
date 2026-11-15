@@ -26,3 +26,4 @@ notebooks/*
 !notebooks/etl.ipynb
 !notebooks/groundtruth.ipynb
 !notebooks/eit_adaptivefiltering_v3_executed.ipynb
+!notebooks/eit_adaptivefiltering_v3.ipynb
