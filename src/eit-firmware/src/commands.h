@@ -253,15 +253,18 @@ bool calibrateCommand(String const & command, String const & arguments)
         bno.getCalibration(&sys, &gyro, &accel, &mag);
         if (sys == 3 && gyro == 3 && accel == 3 && mag == 3) {
             adafruit_bno055_offsets_t offsets;
-            bno.getSensorOffsets(offsets);
-            SL(); LOG("# CALIB_OFFSETS:");
+            if (!bno.getSensorOffsets(offsets)) {
+                SL(); LOG("CALIBRATION FAILED: BNO055 offsets are not available\r\n");
+                return true;
+            }
+            SL(); LOG("CALIB_OFFSETS:");
             LOG(offsets.accel_offset_x); LOG(","); LOG(offsets.accel_offset_y); LOG(","); LOG(offsets.accel_offset_z); LOG(",");
             LOG(offsets.gyro_offset_x); LOG(","); LOG(offsets.gyro_offset_y); LOG(","); LOG(offsets.gyro_offset_z); LOG(",");
             LOG(offsets.mag_offset_x); LOG(","); LOG(offsets.mag_offset_y); LOG(","); LOG(offsets.mag_offset_z); LOG(",");
             LOG(offsets.accel_radius); LOG(","); LOG(offsets.mag_radius); LOG("\r\n");
-            SL(); LOG("# CALIBRATION SAVED\r\n");
+            SL(); LOG("CALIBRATION SAVED\r\n");
         } else {
-            SL(); LOG("# CALIBRATION FAILED: All subsystems must be at level 3\r\n");
+            SL(); LOG("CALIBRATION FAILED: All subsystems must be at level 3\r\n");
         }
         return true;
     } else if (arguments.startsWith("set ")) {
@@ -269,15 +272,18 @@ bool calibrateCommand(String const & command, String const & arguments)
         String data = arguments.substring(4);
         adafruit_bno055_offsets_t offsets;
         
-        // Very basic parsing for 11 comma-separated values
+        // Parse exactly 11 comma-separated values.
         int pos = 0;
         int nextPos;
         int16_t vals[11] = {0};
         for (int i=0; i<11; i++) {
             nextPos = data.indexOf(',', pos);
-            if (nextPos == -1 && i < 10) return true; // Parse error
+            if (nextPos == -1 && i < 10) {
+                SL(); LOG("CALIBRATION LOAD FAILED: expected 11 offsets\r\n");
+                return true;
+            }
             vals[i] = data.substring(pos, nextPos == -1 ? data.length() : nextPos).toInt();
-            pos = nextPos + 1;
+            pos = nextPos == -1 ? data.length() : nextPos + 1;
         }
         
         offsets.accel_offset_x = vals[0]; offsets.accel_offset_y = vals[1]; offsets.accel_offset_z = vals[2];
@@ -286,12 +292,12 @@ bool calibrateCommand(String const & command, String const & arguments)
         offsets.accel_radius = vals[9];   offsets.mag_radius = vals[10];
         
         bno.setSensorOffsets(offsets);
-        SL(); LOG("# CALIBRATION LOADED\r\n");
+        SL(); LOG("CALIBRATION LOADED\r\n");
         return true;
     } else if (arguments == "load") {
         // The desktop app handles 'load' by sending 'calibrate set ...'
         // We just print a request
-        SL(); LOG("# CALIBRATION_LOAD_REQUEST\r\n");
+        SL(); LOG("CALIBRATION_LOAD_REQUEST\r\n");
         return true;
     }
     return false;

@@ -63,7 +63,11 @@ from src.app.writer import FileWriterThread
 from src.app.session import SessionInfo, create_session, resume_session
 from src.app.participant_db import ParticipantDB
 from src.app.participant_dialog import ParticipantDialog
-from src.app.calibration import StaticCalibrationDialog
+from src.app.calibration import (
+    StaticCalibrationDialog,
+    load_calibration_file,
+    save_calibration_file,
+)
 
 # ======================================================================
 # Configure logging
@@ -477,37 +481,66 @@ class MainWindow(QMainWindow):
                     s, g, a, m = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3])
                     self.lbl_calib_status.setText(f"Calib[Sys:{s} G:{g} A:{a} M:{m}]")
                     
+                    # Keep the dialog current even while it is hidden.  The
+                    # previous visibility check made the window open with
+                    # stale zeroes after calibration had already progressed.
+                    if self.calib_dialog:
+                        self.calib_dialog.update_calib(s, g, a, m)
+
                     # Auto-prompt calibration dialog on first connection if not calibrated
                     if not getattr(self, '_calib_prompted', False):
                         self._calib_prompted = True
-                        if s < 3:
+                        if min(s, g, a, m) < 3:
                             self._show_calib_dialog()
 
-                    if self.calib_dialog and self.calib_dialog.isVisible():
-                        self.calib_dialog.update_calib(s, g, a, m)
                 except ValueError:
                     pass
             return
 
         if clean_line.startswith("# CALIBRATION:"):
             # Firmware calibration load status
-            if self.calib_dialog and self.calib_dialog.isVisible():
-                if "Loaded" in clean_line:
-                    self.calib_dialog.show_loaded_status()
+            if self.calib_dialog and "Loaded" in clean_line:
+                self.calib_dialog.show_loaded_status()
             self.statusBar().showMessage(clean_line)
             return
 
-        if clean_line.startswith("# CALIB_OFFSETS:"):
-            offsets = clean_line.replace("# CALIB_OFFSETS:", "").strip()
-            calib_file = os.path.join(os.path.dirname(__file__), "calibration.json")
-            with open(calib_file, "w") as f:
-                json.dump({"offsets": offsets}, f)
-            if self.calib_dialog:
-                self.calib_dialog.show_offsets_saved(offsets)
+        # Firmware normally emits one comment prefix through SL(). Accept
+        # the historical double-prefix form too while older firmware is in
+        # use, so calibration offsets are not silently discarded as comments.
+        calibration_line = clean_line
+        if calibration_line.startswith("# # "):
+            calibration_line = calibration_line[2:].strip()
+
+        if calibration_line.startswith("# CALIB_OFFSETS:"):
+            offsets = calibration_line.replace("# CALIB_OFFSETS:", "", 1).strip()
+            if not self.calib_dialog or not self.calib_dialog.pending_save_path:
+                self.statusBar().showMessage(
+                    "Calibration offsets received, but no save operation is pending"
+                )
+                return
+            try:
+                save_calibration_file(
+                    self.calib_dialog.pending_save_path,
+                    offsets,
+                    self.calib_dialog.calibration_status,
+                )
+            except (OSError, ValueError) as exc:
+                self.calib_dialog.show_file_error(str(exc))
+                self.statusBar().showMessage("Calibration file could not be saved")
+                return
+            self.calib_dialog.show_offsets_saved(offsets)
+            self.calib_dialog.show_save_success()
             self.statusBar().showMessage("✓ Calibration offsets saved to PC")
             return
             
-        if clean_line.startswith("# CALIBRATION_LOAD_REQUEST"):
+        if calibration_line.startswith("# CALIBRATION_LOAD_REQUEST"):
+            if self.calib_dialog:
+                self.calib_dialog.show_no_saved_calibration(
+                    "Choose a calibration JSON file with Load calibration..."
+                )
+            return
+
+        if False and calibration_line.startswith("# CALIBRATION_LOAD_REQUEST"):
             calib_file = os.path.join(os.path.dirname(__file__), "calibration.json")
             try:
                 with open(calib_file, "r") as f:
@@ -527,17 +560,25 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("No saved calibration found")
             return
 
-        if clean_line.startswith("# CALIBRATION SAVED"):
+        if calibration_line.startswith("# CALIBRATION SAVED"):
             self.statusBar().showMessage("✓ Calibration saved")
             return
 
-        if clean_line.startswith("# CALIBRATION FAILED"):
+        if calibration_line.startswith("# CALIBRATION LOAD FAILED"):
+            if self.calib_dialog:
+                self.calib_dialog.show_no_saved_calibration(
+                    clean_line.replace("# ", "")
+                )
+            self.statusBar().showMessage("Calibration load was rejected by the BNO055")
+            return
+
+        if calibration_line.startswith("# CALIBRATION FAILED"):
             if self.calib_dialog:
                 self.calib_dialog.show_save_failed()
             self.statusBar().showMessage("✗ Calibration save failed — not fully calibrated")
             return
 
-        if clean_line.startswith("# CALIBRATION LOADED"):
+        if calibration_line.startswith("# CALIBRATION LOADED"):
             self.statusBar().showMessage("✓ Calibration loaded into firmware")
             if self.calib_dialog:
                 self.calib_dialog.show_loaded_status()
@@ -712,12 +753,9 @@ class MainWindow(QMainWindow):
             # Create calibration dialog (hidden by default)
             self.calib_dialog = StaticCalibrationDialog(self)
             self.calib_dialog.save_requested.connect(
-                lambda: self.serial_worker.send_command("calibrate save"))
+                self._request_calibration_save)
             self.calib_dialog.load_requested.connect(
-                lambda: self.serial_worker.send_command("calibrate load"))
-                
-            # Request calibration load on connection
-            QTimer.singleShot(500, lambda: self.serial_worker.send_command("calibrate load"))
+                self._request_calibration_load)
         else:
             self.serial_worker.stop()
             self.serial_worker = None
@@ -728,6 +766,40 @@ class MainWindow(QMainWindow):
                 self.calib_dialog.close()
                 self.calib_dialog = None
             self.statusBar().showMessage("Disconnected")
+
+    def _request_calibration_save(self, path: str):
+        """Ask the BNO055 for offsets; the response is written to ``path``."""
+        if not self.serial_worker or not self.serial_worker.is_running:
+            if self.calib_dialog:
+                self.calib_dialog.show_file_error("The device is not connected")
+            return
+        if not self.calib_dialog or not self.calib_dialog.is_fully_calibrated:
+            if self.calib_dialog:
+                self.calib_dialog.show_save_failed()
+            return
+        self.calib_dialog.begin_save(path)
+        self.serial_worker.send_command("calibrate save")
+        self.statusBar().showMessage("Requesting calibration offsets from the BNO055...")
+
+    def _request_calibration_load(self, path: str):
+        """Validate a selected file and apply it to the BNO055."""
+        if not self.serial_worker or not self.serial_worker.is_running:
+            if self.calib_dialog:
+                self.calib_dialog.show_file_error("The device is not connected")
+            return
+        try:
+            record = load_calibration_file(path)
+        except (OSError, ValueError, TypeError) as exc:
+            if self.calib_dialog:
+                self.calib_dialog.show_file_error(str(exc))
+            self.statusBar().showMessage("Calibration file could not be loaded")
+            return
+
+        offsets = ",".join(str(value) for value in record["offsets"])
+        self.calib_dialog.begin_load(path)
+        self.calib_dialog.show_offsets_loaded(offsets)
+        self.serial_worker.send_command(f"calibrate set {offsets}")
+        self.statusBar().showMessage("Calibration offsets sent to the BNO055...")
 
     def _show_calib_dialog(self):
         if self.calib_dialog:
