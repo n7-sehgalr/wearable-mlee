@@ -119,6 +119,19 @@ void recalculateGlobals()
     g_iPDB_mod              = g_iDAC_trigger_interval * g_iDAC_points;
 
     if( g_iDrivingDist > g_iElectrodes/2) g_iDrivingDist = g_iElectrodes/2;
+
+    // Precompute single-precision cosine/sine LUT for fast I/Q demodulation
+    for (uint32_t k = 0; k < g_iSamples_per_cycle && k < g_iSamples_per_cycle_max; ++k) {
+        float angle = (2.0f * (float)PI * (float)k) / (float)g_iSamples_per_cycle;
+        g_afCosLut[k] = cosf(angle);
+        g_afSinLut[k] = sinf(angle);
+    }
+
+    // Ensure pacing interval is not shorter than two ADC captures + overhead
+    uint32_t min_eit_us = (uint32_t)(2.0f * ((float)g_iSamples / g_fADC_frequency) * 1000000.0f) + 200U;
+    if (g_iEitInterval_us < min_eit_us) {
+        g_iEitInterval_us = min_eit_us;
+    }
 }
 
 // ADC Array
@@ -126,6 +139,17 @@ void recalculateGlobals()
 uint32_t const g_iSamples_useful_max = g_iSamples_per_cycle_max * g_iSample_cycles_max;
 uint32_t const g_iSamples_max        = g_iSamples_useful_max + g_iSample_rubbish_max;
 volatile uint32_t g_aiSamples[g_iSamples_max];
+volatile uint32_t g_aiSamples2[g_iSamples_max];
+
+// Precomputed I/Q demodulation lookup tables (rebuilt in recalculateGlobals)
+float g_afCosLut[g_iSamples_per_cycle_max];
+float g_afSinLut[g_iSamples_per_cycle_max];
+
+// Constant EIT frame pacing interval (microseconds).
+// 1600 us = 625.0 Hz = 40 x 40 us DAC excitation cycles (phase-aligned).
+uint32_t const g_iEitInterval_min_us = 1000;
+uint32_t const g_iEitInterval_max_us = 100000;
+uint32_t g_iEitInterval_us           = 1600;
 
 
 // EIT Data
@@ -138,6 +162,7 @@ extern volatile float g_fImpedancePhase2;
 // IMU
 extern Adafruit_BNO055 bno;
 extern uint8_t system_cal, gyro_cal, accel_cal, mag_cal;
+extern bool g_bImuConnected;
 
 
 // System 

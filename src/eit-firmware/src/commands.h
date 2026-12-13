@@ -127,6 +127,7 @@ void possibleValues(bool get = true)
     LOG("dacMode, ");
     LOG("delay, ");
     LOG("dist, ");
+    LOG("eitInterval, ");
     LOG("electrodes, ");
     LOG("inputGainResistor1, ");
     LOG("inputGainResistor2, ");
@@ -136,6 +137,7 @@ void possibleValues(bool get = true)
     LOG("samplesPerCycle, ");
     LOG("sampleRubbish, ");
     LOG("mapToLines, ");
+    if (get) LOG("imuConnected, ");
     LOG("imucal, ");
     LOG("\r\n");
 }
@@ -206,6 +208,8 @@ bool getAll(String const & match_to)
     SL();LOG("pdbCycleLength"    ); LOG(": "); LOG(g_iPDB_cycleLength        );
     SL();LOG("dacTriggerInterval"); LOG(": "); LOG(g_iDAC_trigger_interval   );
     SL();LOG("pdbMod"            ); LOG(": "); LOG(g_iPDB_mod                );
+    SL();LOG("eitInterval"       ); LOG(": "); LOG(g_iEitInterval_us         ); LOG(" us");
+    SL();LOG("imuConnected"      ); LOG(": "); LOG(g_bImuConnected ? "true" : "false");
 
     return true;
 }
@@ -247,6 +251,25 @@ bool getCalOffsets(String const & match_to)
 bool calibrateCommand(String const & command, String const & arguments) 
 {
     if (command != "calibrate") return false;
+
+    if (arguments == "load") {
+        // The desktop app handles 'load' by sending 'calibrate set ...'
+        // We just print a request
+        SL(); LOG("CALIBRATION_LOAD_REQUEST\r\n");
+        return true;
+    }
+
+    if (!g_bImuConnected) {
+        if (arguments.startsWith("set ")) {
+            SL(); LOG("CALIBRATION LOAD FAILED: No BNO055 detected\r\n");
+        } else {
+            SL(); LOG("CALIBRATION FAILED: No BNO055 detected\r\n");
+        }
+        return true;
+    }
+
+    // Ensure non-blocking I2C2 state machine is idle before Wire2/bno calls
+    imu_abort_if_busy();
     
     if (arguments == "save") {
         uint8_t sys, gyro, accel, mag;
@@ -294,11 +317,6 @@ bool calibrateCommand(String const & command, String const & arguments)
         bno.setSensorOffsets(offsets);
         SL(); LOG("CALIBRATION LOADED\r\n");
         return true;
-    } else if (arguments == "load") {
-        // The desktop app handles 'load' by sending 'calibrate set ...'
-        // We just print a request
-        SL(); LOG("CALIBRATION_LOAD_REQUEST\r\n");
-        return true;
     }
     return false;
 }
@@ -339,6 +357,8 @@ bool getConfigCommand(String const & command, String const & arguments)
     || getDirect("pdbCycleLength"    , "pdbcyclelength"    , arguments, g_iPDB_cycleLength        )
     || getDirect("dacTriggerInterval", "dactriggerinterval", arguments, g_iDAC_trigger_interval   )
     || getDirect("pdbMod"            , "pdbmod"            , arguments, g_iPDB_mod                )
+    || getDirect("eitInterval"       , "eitinterval"       , arguments, g_iEitInterval_us         )
+    || getDirect("imuConnected"      , "imuconnected"      , arguments, g_bImuConnected           )
 
     || unknownValue(arguments);
 }
@@ -360,6 +380,7 @@ bool setConfigCommand(String const & command, String const & arguments)
      || setDirectE<DACModes>("dacMode", "dacmode"           , arg1, arg2, g_eDACMode                )
      || setDirect("delay"             , "delay"             , arg1, arg2, g_iDelay_ms               , g_iDelay_min_ms               , g_iDelay_max_ms)
      || setDirect("dist"              , "dist"              , arg1, arg2, g_iDrivingDist                   , 1                             , g_iElectrodes/2)
+     || setDirect("eitInterval"       , "eitinterval"       , arg1, arg2, g_iEitInterval_us         , g_iEitInterval_min_us         , g_iEitInterval_max_us)
      || setDirect("electrodes"        , "electrodes"        , arg1, arg2, g_iElectrodes             , g_iElectrodes_min             , g_iElectrodes_max)
      || setDirect("inputGainResistor1", "inputgainresistor1", arg1, arg2, g_iInputGainResistor1_ohms, g_iInputGainResistor_min_ohms , g_iInputGainResistor_max_ohms)
      || setDirect("inputGainResistor2", "inputgainresistor2", arg1, arg2, g_iInputGainResistor2_ohms, g_iInputGainResistor_min_ohms , g_iInputGainResistor_max_ohms)
@@ -407,12 +428,32 @@ bool runCommand(String const & command, String const & arguments)
 
 bool processCommands()
 {
-    // Is there anything in the input buffer
-    if( Serial.peek() == -1 ) return false;
-    
-    SDK_DelayAtLeastUs(g_iDelay_ms * 1000, SystemCoreClock);
-    // TODO: use state machine to manage timeout (infinate time time out until newline is pushed)
-    String commandString = Serial.readStringUntil('\n').toLowerCase().trim();
+    // Non-blocking line accumulator: drains available bytes without delaying EIT.
+    static char s_cmdBuf[192];
+    static uint8_t s_cmdLen = 0;
+
+    bool lineComplete = false;
+    while (Serial.available() > 0) {
+        int c = Serial.read();
+        if (c < 0) break;
+        if (c == '\n' || c == '\r') {
+            if (s_cmdLen > 0) {
+                lineComplete = true;
+                break;
+            }
+        } else if (s_cmdLen < (uint8_t)(sizeof(s_cmdBuf) - 1U)) {
+            s_cmdBuf[s_cmdLen++] = (char)c;
+        }
+    }
+
+    if (!lineComplete) {
+        return false;
+    }
+
+    s_cmdBuf[s_cmdLen] = '\0';
+    s_cmdLen = 0;
+
+    String commandString = String(s_cmdBuf).toLowerCase().trim();
 
     Serial.print("\r\n");
 
@@ -429,8 +470,6 @@ bool processCommands()
             || runCommand(command, arguments)
             || calibrateCommand(command, arguments)
             || unknownCommand(command);
-
-    Serial.clear();
 
     Serial.print("\r\n");
 

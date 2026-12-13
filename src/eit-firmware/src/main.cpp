@@ -66,8 +66,9 @@ volatile float g_fImpedancePhase2 = 0.0f;
 // - The third parameter (&Wire2) tells the library to use the Teensy's second I2C bus (SDA=4, SCL=3).
 Adafruit_BNO055 bno = Adafruit_BNO055(55, 0x28, &Wire2);
 
-// A place to store the IMU calibration status.
+// A place to store the IMU calibration status and connection state.
 uint8_t system_cal = 0, gyro_cal = 0, accel_cal = 0, mag_cal = 0;
+bool g_bImuConnected = false;
 
 void recalulatePeripherals();
 
@@ -98,9 +99,8 @@ extern "C" int main()
     getAll("all");
     SDK_DelayAtLeastUs(g_iStartupDelay_ms * 1000, SystemCoreClock); // Give the user time (g_iStartupDelay_ms) to see the logo
 
-    // Timing variables for non-blocking data packet transmission
-    unsigned long previousPacketTime = 0;
-    const unsigned long packetInterval = 10000; // 10,000 microseconds = 10ms (100 Hz)
+    uint32_t nextEitTimeUs = micros();
+    imu_reset_schedule();
     
     // Main Loop
     for (;;)
@@ -111,30 +111,43 @@ extern "C" int main()
 
         BOARD_LED_ON();
         if (g_bRun) { 
-            // Special handling for the main EIT mode to enable cooperative multitasking.
+            // Special handling for the main EIT mode to enable deterministic pacing.
             if (g_eMode == Modes::EIT) {
                 // --------------------------------------------------
-                // 1. HIGH-FREQUENCY EIT BLOCK
+                // 1. CONSTANT-RATE EIT BLOCK (phase-accumulated grid)
                 // --------------------------------------------------
-                // This runs as fast as the loop allows, continuously updating impedance values.
-                collect_eit_frame();
+                uint32_t now = micros();
+                if ((int32_t)(now - nextEitTimeUs) >= 0) {
+                    nextEitTimeUs += g_iEitInterval_us;
+                    // Guard against burst catch-up after pauses/commands
+                    if ((int32_t)(now - nextEitTimeUs) >= (int32_t)g_iEitInterval_us) {
+                        nextEitTimeUs = now + g_iEitInterval_us;
+                    }
+                    collect_eit_frame();
+                }
 
                 // --------------------------------------------------
-                // 2. TIMED DATA PACKET BLOCK
+                // 2. NON-BLOCKING I2C2 IMU POLL & SLACK-WINDOW TX
                 // --------------------------------------------------
-                unsigned long currentMicros = micros(); // Check the current time
-                if (currentMicros - previousPacketTime >= packetInterval) {
-                    previousPacketTime = currentMicros; // Reset the timer for the next interval
-                    sample_and_send_data(); // Read IMU and send the combined data packet.
+                imu_poll_step();
+                if ((int32_t)(nextEitTimeUs - micros()) > 120) {
+                    imu_flush_ready_packet();
                 }
             } else {
                 g_ModeFunctions[g_eMode](); // Run other modes (like tests) in the old blocking way.
+                nextEitTimeUs = micros();
+                imu_reset_schedule();
             }
+        } else {
+            nextEitTimeUs = micros();
+            imu_reset_schedule();
         }
         
-        // Check if we have recieved any commands via the serial port and act on them
-        processCommands();
-        // The blocking delay(10) is removed to allow the loop to run freely.
+        // Check if we have received any commands via the serial port (non-blocking)
+        if (processCommands()) {
+            nextEitTimeUs = micros();
+            imu_reset_schedule();
+        }
     }
 
     BOARD_LED_OFF();
@@ -154,7 +167,8 @@ void setup()
     // --- New BNO055 Initialization ---
     LOG("Attempting to initialize BNO055...\r\n");
     /* Initialise the BNO055 sensor. This will also start Wire2. */
-    if(!bno.begin())
+    g_bImuConnected = bno.begin();
+    if (!g_bImuConnected)
     {
       /* If this fails, there's a problem detecting the BNO055. Check your wiring and I2C address. */
       LOG("Oops, no BNO055 detected ... Check your wiring or I2C ADDR!\r\n");
@@ -254,23 +268,25 @@ extern "C" void __attribute__((interrupt("IRQ"))) ADC0_IRQHandler()
     BOARD_ADCFLG_TOGGLE();    
 }
 
-void adc_collect_samples(uint32_t * sample_array, uint16_t samples)
+void adc_start_samples(volatile uint32_t * sample_array, uint16_t samples)
 {
     g_bWaitForResults = true;
-        /* Setup transfer */
+    /* Setup transfer */
     EDMA_PrepareTransfer(&g_sTransferConfig, (void *) & (ADC_measure_base->R[0]), sizeof(ADC_measure_base->R[0]),
-                         (void *)sample_array, sizeof(sample_array[0]), sizeof(ADC_measure_base->R[0]),
+                         const_cast<uint32_t *>(sample_array), sizeof(sample_array[0]), sizeof(ADC_measure_base->R[0]),
                          samples * sizeof(sample_array[0]), kEDMA_PeripheralToMemory);
-    //EDMA_SubmitTransfer(&g_hEDMA_Handle, &g_sTransferConfig);
-    
+
     EDMA_SetTransferConfig(DMA0, ADC_measure_DMA_channel, &g_sTransferConfig, NULL);
     /* Enable transfer. */
-    
     EDMA_StartTransfer(&g_hEDMA_Handle);
     ADC16_EnableDMA(ADC_measure_base, true);
-    //ADC16_SetChannelConfig(ADC_measure_base, ADC_measure_group, &ADC_sense_config);
     DAC_ClearBufferStatusFlags(DAC_base, DAC_GetBufferStatusFlags(DAC_base));
     DAC_EnableBufferInterrupts(DAC_base, kDAC_BufferWatermarkInterruptEnable);
+}
+
+void adc_collect_samples(uint32_t * sample_array, uint16_t samples)
+{
+    adc_start_samples(sample_array, samples);
 
     // The ADC read is started by the DAC watermark interrupt, this keeps the ADC read synchronized with the DAC
     // g_bWaitForResults is cleared when the DMA ADC read is complete

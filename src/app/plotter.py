@@ -7,6 +7,7 @@ from src.app.constants import (
     EIT_DISPLAY_MAX_POINTS, EIT_DISPLAY_WINDOW_SECONDS,
     EIT_AUTOSCALE_PADDING, EIT_AUTOSCALE_MIN_RANGE,
     EIT_AUTOSCALE_HYSTERESIS, EIT_RAW_CURVE_ALPHA,
+    EIT_NOMINAL_SAMPLE_RATE_HZ,
     MARKER_COLORS, MARKER_MAX_VISIBLE_ANNOTATIONS,
 )
 from src.app.filters import StreamingEMA, StreamingMA, compute_autoscale_range
@@ -50,7 +51,10 @@ class DataPlotter(pg.PlotWidget):
             for label in self.labels:
                 self.smoothed_buffers[label] = np.zeros(max_points)
                 if smoothing_method == 'ema':
-                    self.filters[label] = StreamingEMA(cutoff_hz=ema_cutoff_hz)
+                    self.filters[label] = StreamingEMA(
+                        cutoff_hz=ema_cutoff_hz,
+                        sample_rate_hz=EIT_NOMINAL_SAMPLE_RATE_HZ,
+                    )
                 else:
                     self.filters[label] = StreamingMA(window=ma_window)
                     
@@ -139,17 +143,17 @@ class DataPlotter(pg.PlotWidget):
             else:
                 y = self.data_buffers[label][start:]
             curve.setData(t_data, y)
-            all_y.extend(y)
+            all_y.append(y)
             
         for label, curve in self.raw_curves:
             y_raw = self.data_buffers[label][start:]
             curve.setData(t_data, y_raw)
-            all_y.extend(y_raw)
+            all_y.append(y_raw)
             
         # Autoscale with hysteresis
         if all_y:
             y_min, y_max = compute_autoscale_range(
-                np.array(all_y),
+                np.concatenate(all_y),
                 padding_frac=EIT_AUTOSCALE_PADDING,
                 min_range=EIT_AUTOSCALE_MIN_RANGE
             )

@@ -93,6 +93,10 @@ EIT_RAW_CURVE_ALPHA = 80              # alpha (0-255) for raw signal overlay
 # IMU display
 IMU_DISPLAY_MAX_POINTS = 1000         # ring buffer size for IMU plots
 
+# Live sampling rate display & EMA nominal rate
+EIT_RATE_WINDOW_SAMPLES = 200         # samples used for live Hz calculation
+EIT_NOMINAL_SAMPLE_RATE_HZ = 625.0    # firmware fixed pacing rate (1600 us)
+
 # ======================================================================
 # Serial / acquisition
 # ======================================================================

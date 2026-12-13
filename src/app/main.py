@@ -57,6 +57,7 @@ from src.app.constants import (
     WRITER_QUEUE_MAXSIZE, WRITER_SHUTDOWN_TIMEOUT_S,
     SESSION_TIME_FORMAT, SESSION_DATE_FORMAT,
     DEFAULT_DATA_DIR, PARTICIPANT_DB_FILENAME,
+    EIT_RATE_WINDOW_SAMPLES,
 )
 from src.app.plotter import DataPlotter
 from src.app.writer import FileWriterThread
@@ -203,6 +204,10 @@ class MainWindow(QMainWindow):
         self.eit_packet_count = 0
         self.imu_packet_count = 0
         self.skipped_line_count = 0
+
+        # Live EIT sampling rate estimation (from Teensy hardware timestamp_us)
+        self._eit_dt_us = collections.deque(maxlen=EIT_RATE_WINDOW_SAMPLES)
+        self._last_eit_hw_ts_us = None
 
         # Current hardware timestamp (string) for markers
         self.last_hardware_timestamp = "0"
@@ -458,7 +463,13 @@ class MainWindow(QMainWindow):
         self.plot_imu_orient.redraw()
 
         # Update status labels
-        self.lbl_eit_count.setText(f"EIT: {self.eit_packet_count} pkts")
+        if self._eit_dt_us:
+            mean_dt_us = sum(self._eit_dt_us) / len(self._eit_dt_us)
+            rate = 1_000_000.0 / mean_dt_us if mean_dt_us > 0 else 0.0
+            self.lbl_eit_count.setText(
+                f"EIT: {self.eit_packet_count} pkts ({rate:.1f} Hz)")
+        else:
+            self.lbl_eit_count.setText(f"EIT: {self.eit_packet_count} pkts")
         self.lbl_imu_count.setText(f"IMU: {self.imu_packet_count} pkts")
         self.lbl_skipped.setText(f"Skipped: {self.skipped_line_count}")
         if self.latest_display_text:
@@ -605,6 +616,13 @@ class MainWindow(QMainWindow):
                 return
 
             self.eit_packet_count += 1
+            if self._last_eit_hw_ts_us is not None:
+                dt_us = ts - self._last_eit_hw_ts_us
+                if dt_us < 0:
+                    dt_us += 2**32
+                if 0 < dt_us < 1_000_000:
+                    self._eit_dt_us.append(dt_us)
+            self._last_eit_hw_ts_us = ts
             self.last_hardware_timestamp = parts[0].strip()
             t = ts / 1_000_000.0
             
@@ -719,6 +737,7 @@ class MainWindow(QMainWindow):
         if self._reconnecting:
             self._reconnect_timer.stop()
             self._reconnecting = False
+            self._last_eit_hw_ts_us = None
             self.btn_connect.setText("Connect")
             self.btn_reconnect.setVisible(False)
             self.btn_record.setEnabled(False)
@@ -735,6 +754,8 @@ class MainWindow(QMainWindow):
             self.eit_packet_count = 0
             self.imu_packet_count = 0
             self.skipped_line_count = 0
+            self._eit_dt_us.clear()
+            self._last_eit_hw_ts_us = None
             self._calib_prompted = False
 
             self.serial_worker = SerialWorker(port)
@@ -925,6 +946,7 @@ class MainWindow(QMainWindow):
 
             self._reconnect_timer.stop()
             self._reconnecting = False
+            self._last_eit_hw_ts_us = None
 
             self.serial_worker = SerialWorker(self._reconnect_port)
             self.serial_worker.error_occurred.connect(
